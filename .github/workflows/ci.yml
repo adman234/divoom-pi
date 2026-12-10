@@ -82,8 +82,25 @@ jobs:
         run: sudo ./install.sh --no-start
       - name: The command works
         run: divoom-pi --version
-      - name: Doctor runs (failures are expected without Bluetooth hardware)
-        run: divoom-pi doctor || true
+      - name: Doctor runs, and only the hardware checks fail
+        # A runner has no Bluetooth adapter and the service is not started
+        # (--no-start), so those three checks fail. Any other failure, or a
+        # crash (which also exits 1), is a real problem; `|| true` hid both.
+        run: |
+          set +e
+          out=$(divoom-pi doctor 2>&1); code=$?
+          set -e
+          echo "$out"
+          if [ "$code" -gt 1 ] || echo "$out" | grep -q 'Traceback'; then
+            echo "::error::divoom-pi doctor crashed (exit $code)"
+            exit 1
+          fi
+          unexpected=$(echo "$out" | grep '^\[FAIL\]' | grep -vE '\] (bluetooth adapter|adapter powered|gateway port) ' || true)
+          if [ -n "$unexpected" ]; then
+            echo "::error::doctor failed checks that do not need Bluetooth hardware"
+            echo "$unexpected"
+            exit 1
+          fi
       - name: The service is installed
         run: systemctl cat divoom-pi
       - name: The installed unit actually starts and listens
