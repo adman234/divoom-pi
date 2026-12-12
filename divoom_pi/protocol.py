@@ -212,13 +212,8 @@ def hexdump(data: bytes, limit: int = 64) -> str:
 class MessageParser:
     """Turns a client's TCP byte stream into protocol messages.
 
-    Framing follows the ESP32 firmware rather than trying to be cleverer than
-    it: a payload message ends at the first read whose last byte is 0x02, and
-    an incomplete tail is carried over into the next read. That matters because
-    the Divoom payload is *not* escaped by default, so a 0x02 can legitimately
-    appear inside a payload and scanning for a terminator would split frames in
-    the wrong place. The integration sends each message with its own sendall(),
-    so in practice reads line up with messages.
+    TCP can combine several sendall() calls. Use the payload length to find
+    the next message: an unescaped 0x02 can also occur inside a payload.
     """
 
     def __init__(self, logger, max_message: int = MAX_MESSAGE):
@@ -232,6 +227,22 @@ class MessageParser:
     @property
     def pending(self) -> int:
         return len(self._buffer)
+
+    def _payload_size(self) -> int:
+        buffer = self._buffer
+        length = int.from_bytes(buffer[1:3], "little")
+        # The length excludes the two markers and the 2- or 4-byte checksum.
+        if len(buffer) < length + 4:
+            # Only an escaped length byte (03 04/05/06) can overstate the size.
+            if not any(buffer[i] == 0x03 and buffer[i + 1] in (4, 5, 6) for i in (1, 2)):
+                return 0
+        if length >= 3:
+            for size in (length + 4, length + 6):
+                if size < len(buffer) and buffer[size - 1] == FRAME_END:
+                    if buffer[size] in (FRAME_START, CMD_CONNECT, CMD_DISCONNECT):
+                        return size
+        # Keep the firmware's read-boundary fallback for e.g. escaped frames.
+        return len(buffer) if buffer[-1] == FRAME_END else 0
 
     def feed(self, data: bytes) -> List[Message]:
         """Feed one TCP read; return the messages that completed."""
@@ -266,7 +277,8 @@ class MessageParser:
             if head == FRAME_START:
                 if len(buffer) < MIN_FRAME:
                     break
-                if buffer[-1] != FRAME_END:
+                size = self._payload_size()
+                if not size:
                     if len(buffer) > self._max_message:
                         self._log.warning(
                             "dropping %d buffered bytes: no frame terminator within %d bytes",
@@ -275,8 +287,8 @@ class MessageParser:
                         )
                         buffer.clear()
                     break
-                messages.append(Payload(bytes(buffer)))
-                buffer.clear()
+                messages.append(Payload(bytes(buffer[:size])))
+                del buffer[:size]
                 continue
 
             # Nothing we recognise - drop a byte and try to resynchronise.

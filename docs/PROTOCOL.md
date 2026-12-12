@@ -38,8 +38,7 @@ The channel is the RFCOMM channel of the device's serial port, and differs per m
 Ditoo/Ditoo Mic/Timoo, 4 for Aurabox/Timebox Mini, 1 for everything else. The integration picks a
 default from the device name and lets you override it during setup.
 
-Everything between `01` and `02` is the Divoom's own protocol and the gateway does not interpret
-it. For the record, the integration builds it as:
+The gateway relays Divoom frames unchanged. The integration builds them as:
 
 ```
 01 | length:2 LE | command | args... | checksum:2 LE | 02
@@ -76,15 +75,12 @@ scan and to each client as it connects, matching the firmware.
 
 ## Framing
 
-The catch: **the payload is not escaped**. The integration has an `escape_payload()` that would
-escape `01`, `02` and `03`, but it defaults to off for every device type ("escaping is not needed
-anymore as some smarter guys found out"). So a `02` can appear *inside* a payload, and scanning the
-stream for the next `02` would cut frames in the wrong place.
+Most models send unescaped payloads. A `02` can appear *inside* a payload, even at the end of a TCP
+read, so divoom-pi waits for the declared minimum frame size unless the length itself looks escaped.
 
-The firmware sidesteps this by treating each TCP read as a message boundary: a payload ends at the
-first read whose last byte is `02`, and an incomplete tail is carried into the next read. divoom-pi
-does the same. This works because the integration sends each message with its own `sendall()`, so
-reads and messages line up.
+TCP can combine separate `sendall()` calls. To split messages in one read, divoom-pi checks for
+`02` followed by a message start at the declared length plus framing and a two- or four-byte
+checksum. Otherwise it keeps the firmware's fallback: a read ending in `02` completes the payload.
 
 `divoom_pi/protocol.py` implements exactly this, and `tests/test_protocol.py` pins the behaviour
 down, including a payload with `02` bytes inside it, messages split across reads, and two messages
