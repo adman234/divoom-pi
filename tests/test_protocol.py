@@ -165,12 +165,27 @@ class ParserTest(unittest.TestCase):
             messages, [protocol.Connect("11:22:33:44:55:66", 2), protocol.Payload(ping)]
         )
 
+    def test_image_frames_and_disconnect_in_one_read(self):
+        first = protocol.build_command(0x49, b"\x02\x96")
+        last = protocol.build_command(0x49, b"\xff" * 300)  # four-byte checksum
+        mac = "11:22:33:44:55:66"
+        disconnect = bytes([protocol.CMD_DISCONNECT]) + protocol.parse_mac(mac)
+        self.assertEqual(
+            self.parser.feed(first + last + disconnect),
+            [protocol.Payload(first), protocol.Payload(last), protocol.Disconnect(mac)],
+        )
+        self.assertEqual(self.parser.pending, 0)
+
     def test_payload_containing_an_unescaped_0x02(self):
-        # Escaping is off by default, so 0x02 can appear inside a payload. The
-        # frame still ends at the read boundary, not at the first 0x02.
+        # A read can end on a 0x02 inside the payload.
         payload = protocol.build_command(0x44, bytes([0x02, 0x02, 0x02]))
-        self.assertIn(0x02, payload[1:-1])
-        self.assertEqual(self.parser.feed(payload), [protocol.Payload(payload)])
+        self.assertEqual(self.parser.feed(payload[:7]), [])
+        self.assertEqual(self.parser.feed(payload[7:]), [protocol.Payload(payload)])
+
+    def test_escaped_length(self):
+        # The ping's length byte 0x03 is escaped as 0x03 0x06 on some models.
+        ping = bytes.fromhex("01 03 06 00 46 49 00 02")
+        self.assertEqual(self.parser.feed(ping), [protocol.Payload(ping)])
 
     def test_garbage_is_resynchronised(self):
         ping = protocol.ping()
