@@ -3,5 +3,13 @@
   "extends": [
     "local>adman234/renovate-config",
     "local>adman234/renovate-config:automerge"
+  ],
+  "packageRules": [
+    {
+      "description": "CI tests on the Pythons this runs on (Raspberry Pi OS releases, and Home Assistant 2024.4, the oldest hacs.json allows). Change those by hand when that support changes, not through Renovate.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["python"],
+      "enabled": false
+    }
   ]
 }

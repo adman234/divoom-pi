@@ -39,6 +39,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
+          # Home Assistant 2024.4 (the oldest hacs.json allows) runs on 3.12.
           python-version: "3.12"
       - name: Install what the flow needs
         run: pip install voluptuous
