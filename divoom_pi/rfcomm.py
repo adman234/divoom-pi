@@ -20,7 +20,9 @@ import errno
 import socket
 import sys
 import threading
-from typing import Callable, Optional
+from typing import Callable, List, Optional
+
+from . import protocol
 
 # Result codes from send(), matching the firmware's bt_send_() contract.
 SEND_STILL_CONNECTING = 0
@@ -60,6 +62,9 @@ def open_rfcomm(mac: str, channel: int, timeout: float) -> socket.socket:
     return sock
 
 
+BACKLOG_LIMIT = 256 * 1024  # bytes kept while connecting; an animation is tens of kilobytes
+
+
 class RfcommLink:
     """A single RFCOMM link to one Divoom device, with async connect."""
 
@@ -92,6 +97,8 @@ class RfcommLink:
         self._generation = 0
         self.mac: Optional[str] = None
         self.channel: Optional[int] = None
+        # Commands that arrived while connecting, sent as soon as the link is up.
+        self._backlog: List[bytes] = []
 
     # -- state ---------------------------------------------------------------
 
@@ -134,6 +141,7 @@ class RfcommLink:
                 return
 
             self._teardown_locked("superseded by a new connect request")
+            self._backlog = []
             self._generation += 1
             generation = self._generation
             self.mac = mac
@@ -196,16 +204,31 @@ class RfcommLink:
             self._fail(generation, str(err))
             return
 
-        with self._lock:
-            if generation != self._generation:
-                self._log.info("connect to %s completed but was superseded, dropping it", mac)
+        while True:
+            with self._lock:
+                if generation != self._generation:
+                    self._log.info("connect to %s completed but was superseded, dropping it", mac)
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    return
+                waiting, self._backlog = self._backlog, []
+                if not waiting:
+                    # Only now may send() write directly, so the order is kept.
+                    self._sock = sock
+                    self._set_state(CONNECTED)
+                    break
+            try:
+                for data in waiting:
+                    self._write(sock, data)
+            except OSError as err:
                 try:
                     sock.close()
                 except OSError:
                     pass
+                self._fail(generation, "write failed: %s" % (err.strerror or err))
                 return
-            self._sock = sock
-            self._set_state(CONNECTED)
 
         self._log.info("connected to %s on RFCOMM channel %d", mac, channel)
         reader = threading.Thread(
@@ -251,14 +274,30 @@ class RfcommLink:
             self._generation += 1
             self._teardown_locked(reason)
 
+    def _write(self, sock: socket.socket, data: bytes) -> None:
+        if self._write_chunk > 0 and len(data) > self._write_chunk:
+            for offset in range(0, len(data), self._write_chunk):
+                sock.sendall(data[offset : offset + self._write_chunk])
+                if self._write_delay > 0:
+                    threading.Event().wait(self._write_delay)
+        else:
+            sock.sendall(data)
+
     def send(self, data: bytes) -> int:
         """Relay bytes to the device.
 
         Returns the number of bytes written, SEND_STILL_CONNECTING (0) if the
         link is mid-connect, or SEND_NOT_CONNECTED (-1) if there is no link.
+        While connecting, commands are kept and sent once the link is up. Pings
+        are not: they only ask whether it is up yet.
         """
         with self._lock:
             if self._state == CONNECTING:
+                if data != protocol.ping():
+                    if sum(map(len, self._backlog)) + len(data) <= BACKLOG_LIMIT:
+                        self._backlog.append(data)
+                    else:
+                        self._log.warning("dropped %d bytes: too much is waiting for %s", len(data), self.mac)
                 return SEND_STILL_CONNECTING
             if self._state != CONNECTED or self._sock is None:
                 return SEND_NOT_CONNECTED
@@ -266,13 +305,7 @@ class RfcommLink:
             generation = self._generation
 
         try:
-            if self._write_chunk > 0 and len(data) > self._write_chunk:
-                for offset in range(0, len(data), self._write_chunk):
-                    sock.sendall(data[offset : offset + self._write_chunk])
-                    if self._write_delay > 0:
-                        threading.Event().wait(self._write_delay)
-            else:
-                sock.sendall(data)
+            self._write(sock, data)
         except OSError as err:
             self._log.warning("write to %s failed: %s", self.mac, err.strerror or err)
             self._drop(generation, "write failed")

@@ -44,9 +44,11 @@ class FakeLink(object):
         self.disconnects = []
         self.sent = []
         self.send_result = None
+        self.mac = None
 
     def connect(self, mac, channel):
         self.connects.append((mac, channel))
+        self.mac = mac
         self.state = CONNECTED
 
     def disconnect(self, reason="requested"):
@@ -167,6 +169,22 @@ class GatewayTest(unittest.TestCase):
         sock = self.client()
         sock.sendall(bytes([protocol.CMD_DISCONNECT]) + protocol.parse_mac(MAC))
         self._wait(lambda: self.link.disconnects, "gateway never disconnected the link")
+
+    def test_two_displays_never_get_each_others_commands(self):
+        other = "11:75:58:00:00:02"
+        first, second = self.client(), self.client()
+        first.sendall(bytes([protocol.CMD_CONNECT]) + protocol.parse_mac(MAC) + bytes([2]))
+        self._wait(lambda: len(self.link.connects) == 1, "no first connect")
+        second.sendall(bytes([protocol.CMD_CONNECT]) + protocol.parse_mac(other) + bytes([1]))
+        self._wait(lambda: len(self.link.connects) == 2, "no second connect")
+
+        first.sendall(protocol.ping())
+        self._wait(lambda: self.link.sent, "payload never sent")
+        self.assertEqual(self.link.connects[-1], (MAC, 2), "the link goes back to the first display first")
+
+        second.sendall(bytes([protocol.CMD_DISCONNECT]) + protocol.parse_mac(other))
+        time.sleep(0.2)
+        self.assertEqual(self.link.disconnects, [], "the other display's client must not close this link")
 
     def test_client_limit_is_enforced(self):
         self.config.max_clients = 1

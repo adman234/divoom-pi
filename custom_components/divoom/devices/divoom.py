@@ -192,7 +192,7 @@ class Divoom:
             conn = [0x69]
             conn += bytearray.fromhex(self.mac.replace(':', ''))
             port = self.port or self.autoport
-            conn += [port] if port else [0x00, self.fallbackport]
+            conn += [port or self.fallbackport]  # the gateway reads exactly one channel byte
             try:
                 self.socket.sendall(bytes(conn))
             except socket.error as error:

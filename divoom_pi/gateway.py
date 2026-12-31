@@ -20,6 +20,7 @@ from .bluez import BlueZ, is_divoom
 from .config import Config
 from .mdns import AvahiPublisher
 from .rfcomm import (
+    CONNECTING,
     DISCONNECTED,
     SEND_NOT_CONNECTED,
     SEND_STILL_CONNECTING,
@@ -39,6 +40,9 @@ class Client(object):
         self.bytes_in = 0
         self.bytes_out = 0
         self.close_reason = "closed"
+        # The display this client asked for: its commands go there and nowhere else.
+        self.mac: Optional[str] = None
+        self.channel = 0
 
     @property
     def name(self) -> str:
@@ -327,30 +331,41 @@ class Gateway(object):
                 message.mac,
                 message.channel,
             )
+            client.mac, client.channel = message.mac, message.channel
             self._link.connect(message.mac, message.channel)
             return
 
         if isinstance(message, protocol.Disconnect):
             self._log.info("%s asked to disconnect %s", client.name, message.mac)
+            if self._link.mac not in (None, message.mac):
+                return  # the link serves another display by now
             self._link.disconnect("requested by %s" % client.name)
             return
 
         if isinstance(message, protocol.Payload):
+            if client.mac and self._link.mac != client.mac:
+                # Another client took the link for its own display. The Pi talks to one at a time, so take
+                # turns: never send this to the wrong one.
+                if self._link.state == CONNECTING:
+                    self._send_to(client, protocol.REPLY_CONNECTING)
+                    return
+                self._link.connect(client.mac, client.channel)
             result = self._link.send(message.data)
             if result == SEND_STILL_CONNECTING:
-                self._log.debug(
-                    "dropped %d byte payload: Bluetooth still connecting", len(message.data)
-                )
-                self._broadcast(protocol.REPLY_CONNECTING)
+                self._log.debug("%d byte payload while Bluetooth is still connecting", len(message.data))
+                self._send_to(client, protocol.REPLY_CONNECTING)
             elif result == SEND_NOT_CONNECTED:
                 self._log.debug(
                     "dropped %d byte payload: no Bluetooth connection", len(message.data)
                 )
-                self._broadcast(protocol.REPLY_NOT_CONNECTED)
+                self._send_to(client, protocol.REPLY_NOT_CONNECTED)
 
     def _on_bluetooth_data(self, data: bytes) -> None:
         self._log.debug("device -> gateway: %s", protocol.hexdump(data))
-        self._broadcast(data)
+        with self._clients_lock:
+            clients = [c for c in self._clients.values() if c.mac in (None, self._link.mac)]
+        for client in clients:
+            self._send_to(client, data)
 
     def _prepare_connection(self, mac: str) -> None:
         """Best-effort pairing before the first connect to an unknown device.
